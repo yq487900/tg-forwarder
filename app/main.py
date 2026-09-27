@@ -394,6 +394,12 @@ class Worker:
                       'pending_phone': None, 'need_password': False}
         self._phone_code_hash = None
         self._albums = {}          # (来源, grouped_id) -> {'msgs': {id: msg}, 'task': asyncio.Task}
+        # 已转发过的源消息 id（防重复转发）：{src_key: {msg_id: 转发时间戳}}。
+        # 补偿扫描与 NewMessage 事件是两条独立通道，各自都可能触发转发；
+        # 用这个集合做「转发前查重、转发后标记」，保证同一条消息绝不转两次。
+        self._forwarded = {}
+        self._forwarded_keep = 3600.0   # 保留窗口（秒）：id 单调递增，正常事件不会晚超过 1 小时
+        self._reconcile_guard = 600.0   # 补偿扫描 in-flight 保护：服务端消息距今小于该秒数就跳过（可能仍在事件队列里）
 
     # ---- 线程/事件循环
     def start(self):
@@ -520,6 +526,28 @@ class Worker:
         na, nb = self._norm_id(a), self._norm_id(b)
         return bool(na) and na == nb
 
+    # ---- 转发去重（防补偿扫描与事件通道重复转发同一条消息）
+    def _forwarded_key(self, msg):
+        """从消息对象取源频道归一化 key"""
+        return self._norm_id(getattr(msg, 'chat_id', None) or '')
+
+    def _already_forwarded(self, src_key, msg_ids):
+        """这些消息 id 里是否已有转发过的（在保留窗口内）"""
+        rec = self._forwarded.get(src_key)
+        if not rec:
+            return False
+        return any(mid in rec for mid in msg_ids)
+
+    def _mark_forwarded(self, src_key, msg_ids):
+        """标记这些消息 id 已转发；顺带淘汰过期的旧记录"""
+        now = time.time()
+        rec = self._forwarded.setdefault(src_key, {})
+        for mid in msg_ids:
+            rec[mid] = now
+        stale = [k for k, ts in rec.items() if now - ts > self._forwarded_keep]
+        for k in stale:
+            rec.pop(k, None)
+
     @staticmethod
     def _msg_text(msg):
         parts = [msg.message or '']
@@ -561,8 +589,9 @@ class Worker:
                     append_log('跳过 [%s] %s' % (rule.get('name') or idx + 1, why))
                     continue
                 await self._deliver(rule, msg, why)
-            # 单条消息也抬水位线（含被规则过滤掉的），避免补偿扫描反复重扫
-            bump_watermark(self._norm_id(src), msg.id)
+            # 单条消息也抬水位线（含被规则过滤掉的），避免补偿扫描反复重扫。
+            # flush=True：立即落盘，否则容器重启后磁盘水位线滞后、补偿扫描会把已转发的消息再转一遍。
+            bump_watermark(self._norm_id(src), msg.id, flush=True)
         except Exception as e:
             log.exception('处理消息出错')
             append_log('❌ 处理消息出错：%s' % e)
@@ -680,7 +709,8 @@ class Worker:
                 await self._deliver_group(rule, msgs, why)
             # 整组处理完（无论命中与否）都把水位线抬到该组最大 id：
             # 未命中的组也算「已处理」，否则补偿扫描会一遍遍重扫同一批。
-            bump_watermark(src_norm, max(m.id for m in msgs))
+            # flush=True：立即落盘，防重启后补偿扫描重复转发已处理过的组。
+            bump_watermark(src_norm, max(m.id for m in msgs), flush=True)
         except Exception as e:
             log.exception('处理相册出错')
             append_log('❌ 处理相册出错：%s' % e)
@@ -730,8 +760,20 @@ class Worker:
 
         healed = 0
         top = wm
+        now_ts = time.time()
         for k in order:
             grp = sorted(groups[k], key=lambda x: x.id)
+            # in-flight 保护：断线重连后 Telethon 会异步补推（Got difference），
+            # 事件可能延迟几分钟才到。若这组最新的片「距今太近」，大概率还在事件队列里，
+            # 先跳过（既不补转、也不抬水位线），等下一轮：要么已正常处理、要么超时再补。
+            try:
+                newest = max(getattr(m, 'date', None) for m in grp)
+                if newest is not None and (now_ts - newest.timestamp()) < self._reconcile_guard:
+                    log.info('补偿扫描跳过（消息太新，可能仍在事件队列）：ids=%d..%d 距今 %.0fs',
+                             grp[0].id, grp[-1].id, now_ts - newest.timestamp())
+                    continue
+            except (TypeError, ValueError, OSError, OverflowError):
+                pass
             top = max(top, max(m.id for m in grp))
             # 正在缓存里等收尾的组交给正常流程，别重复转发
             if k[0] == 'g' and (src_key, k[1]) in self._albums:
@@ -784,6 +826,13 @@ class Worker:
         if not target:
             append_log('❌ [%s] 目标频道为空，跳过' % name)
             return
+        # 防重复：这组消息若已转发过（比如补偿扫描先转了、正常事件后到），直接跳过
+        if msgs:
+            src_key = self._forwarded_key(msgs[0])
+            msg_ids = [m.id for m in msgs]
+            if self._already_forwarded(src_key, msg_ids):
+                log.info('跳过重复转发：源=%s ids=%d..%d 已转发过', src_key, msg_ids[0], msg_ids[-1])
+                return
         mode = (rule.get('mode') or 'forward').lower()
         head = '→ %s ｜ 相册%d条 ｜ %s' % (target, len(msgs), why)
         try:
@@ -799,6 +848,8 @@ class Worker:
                     else:
                         await self._send_group_text(target, msgs)
             append_log('✅ [%s] 已转发 %s' % (name, head))
+            if msgs:
+                self._mark_forwarded(self._forwarded_key(msgs[0]), [m.id for m in msgs])
         except Exception as e:
             append_log('❌ [%s] 转发相册失败：%s' % (name, e))
 
@@ -833,6 +884,11 @@ class Worker:
         if not target:
             append_log('❌ [%s] 目标频道为空，跳过' % name)
             return
+        # 防重复：单条消息若已转发过，直接跳过
+        src_key = self._forwarded_key(msg)
+        if self._already_forwarded(src_key, [msg.id]):
+            log.info('跳过重复转发：源=%s id=%d 已转发过', src_key, msg.id)
+            return
         mode = (rule.get('mode') or 'forward').lower()
         head = '→ %s ｜ %s' % (target, why)
         try:
@@ -849,6 +905,7 @@ class Worker:
                     else:
                         await self._send_text(target, msg)
             append_log('✅ [%s] 已转发 %s' % (name, head))
+            self._mark_forwarded(self._forwarded_key(msg), [msg.id])
         except Exception as e:
             append_log('❌ [%s] 转发失败：%s' % (name, e))
 
